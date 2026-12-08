@@ -117,7 +117,8 @@ jobs:
           curl --fail --silent --show-error \
             --cacert "$TLS_DIR/cert.pem" \
             --retry 20 \
-            --retry-connrefused \
+            --retry-all-errors \
+            --retry-max-time 60 \
             --retry-delay 2 \
             --max-time 10 \
             https://127.0.0.1:18080/login \
