@@ -72,25 +72,55 @@ jobs:
 
       - name: Smoke test Docker image
         run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          set -euo pipefail
 
-          trap 'docker logs ramii-smoke; docker rm -f ramii-smoke' EXIT
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TLS_DIR=$(mktemp -d)
+
+          cleanup() {
+            docker logs ramii-smoke || true
+            docker rm -f ramii-smoke || true
+            rm -rf "$TLS_DIR"
+          }
+
+          trap cleanup EXIT
+
+          openssl req -x509 -newkey rsa:2048 \
+            -sha256 -nodes -days 1 \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -keyout "$TLS_DIR/key.pem" \
+            -out "$TLS_DIR/cert.pem"
+
+          chmod 755 "$TLS_DIR"
+          chmod 644 "$TLS_DIR/cert.pem"
+
+          APP_UID=$(docker run --rm \
+            --entrypoint id "$IMAGE:$GITHUB_SHA" -u)
+
+          sudo chown "$APP_UID" "$TLS_DIR/key.pem"
+          chmod_key=600
+          sudo chmod "$chmod_key" "$TLS_DIR/key.pem"
 
           docker run -d \
             --name ramii-smoke \
             -p 127.0.0.1:18080:8080 \
+            -v "$TLS_DIR:/https:ro" \
             -e ASPNETCORE_ENVIRONMENT=Production \
-            -e ASPNETCORE_URLS=http://+:8080 \
+            -e ASPNETCORE_URLS=https://+:8080 \
+            -e ASPNETCORE_Kestrel__Certificates__Default__Path=/https/cert.pem \
+            -e ASPNETCORE_Kestrel__Certificates__Default__KeyPath=/https/key.pem \
             -e Email__Smtp__Enabled=false \
             -e Email__Imap__Enabled=false \
             "$IMAGE:$GITHUB_SHA"
 
           curl --fail --silent --show-error \
+            --cacert "$TLS_DIR/cert.pem" \
             --retry 20 \
             --retry-connrefused \
             --retry-delay 2 \
             --max-time 10 \
-            http://127.0.0.1:18080/login \
+            https://127.0.0.1:18080/login \
             -o /tmp/ramii-login.html
 
           ASSET=$(grep -oE 'src="[^"]*_framework/blazor[^"]*\.js"' \
@@ -99,9 +129,10 @@ jobs:
           test -n "$ASSET"
 
           RESULT=$(curl --fail --silent --show-error \
+            --cacert "$TLS_DIR/cert.pem" \
             -o /dev/null \
             -w '%{http_code} %{content_type}' \
-            "http://127.0.0.1:18080/${ASSET#/}")
+            "https://127.0.0.1:18080/${ASSET#/}")
 
           [[ "$RESULT" == "200 "*javascript* ]]
 
