@@ -60,14 +60,85 @@ jobs:
           echo "$GHCR_TOKEN" | docker login ghcr.io \
             -u "$GITHUB_ACTOR" --password-stdin
 
-      - name: Build and publish Docker image
+      - name: Build Docker image
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
 
           docker build \
             -f ramii.dev/Dockerfile \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:$GITHUB_SHA" .
+
+      - name: Smoke test Docker image
+        run: |
+          set -euo pipefail
+
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TLS_DIR=$(mktemp -d)
+
+          cleanup() {
+            docker logs ramii-smoke || true
+            docker rm -f ramii-smoke || true
+            rm -rf "$TLS_DIR"
+          }
+
+          trap cleanup EXIT
+
+          openssl req -x509 -newkey rsa:2048 \
+            -sha256 -nodes -days 1 \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -keyout "$TLS_DIR/key.pem" \
+            -out "$TLS_DIR/cert.pem"
+
+          chmod 755 "$TLS_DIR"
+          chmod 644 "$TLS_DIR/cert.pem"
+
+          APP_UID=$(docker run --rm \
+            --entrypoint id "$IMAGE:$GITHUB_SHA" -u)
+
+          sudo chown "$APP_UID" "$TLS_DIR/key.pem"
+          chmod_key=600
+          sudo chmod "$chmod_key" "$TLS_DIR/key.pem"
+
+          docker run -d \
+            --name ramii-smoke \
+            -p 127.0.0.1:18080:8080 \
+            -v "$TLS_DIR:/https:ro" \
+            -e ASPNETCORE_ENVIRONMENT=Production \
+            -e ASPNETCORE_URLS=https://+:8080 \
+            -e ASPNETCORE_Kestrel__Certificates__Default__Path=/https/cert.pem \
+            -e ASPNETCORE_Kestrel__Certificates__Default__KeyPath=/https/key.pem \
+            -e Email__Smtp__Enabled=false \
+            -e Email__Imap__Enabled=false \
+            "$IMAGE:$GITHUB_SHA"
+
+          curl --fail --silent --show-error \
+            --cacert "$TLS_DIR/cert.pem" \
+            --retry 20 \
+            --retry-connrefused \
+            --retry-delay 2 \
+            --max-time 10 \
+            https://127.0.0.1:18080/login \
+            -o /tmp/ramii-login.html
+
+          ASSET=$(grep -oE 'src="[^"]*_framework/blazor[^"]*\.js"' \
+            /tmp/ramii-login.html | head -n 1 | cut -d '"' -f 2)
+
+          test -n "$ASSET"
+
+          RESULT=$(curl --fail --silent --show-error \
+            --cacert "$TLS_DIR/cert.pem" \
+            -o /dev/null \
+            -w '%{http_code} %{content_type}' \
+            "https://127.0.0.1:18080/${ASSET#/}")
+
+          [[ "$RESULT" == "200 "*javascript* ]]
+
+      - name: Publish verified Docker image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
 
           docker push "$IMAGE:$GITHUB_SHA"
           docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:production"
